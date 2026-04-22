@@ -1,0 +1,21 @@
+{
+  "name": "designer-3d-local",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently \"npm run dev -w @designer3d/server\" \"npm run dev -w @designer3d/web\"",
+    "build": "npm run build -w @designer3d/web && npm run build -w @designer3d/server",
+    "start": "npm run start -w @designer3d/server",
+    "check": "npm run check -w @designer3d/web && npm run check -w @designer3d/server",
+    "test": "npm run test -w @designer3d/server",
+    "test:e2e": "npm run build && playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.55.0",
+    "concurrently": "^9.2.1",
+    "typescript": "^5.9.3"
+  }
+}
