@@ -34,11 +34,6 @@ test-results/
 output/
 .playwright-cli/
 
-# Keep curated documentation screenshots
-!docs/
-!docs/assets/
-!docs/assets/**
-
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

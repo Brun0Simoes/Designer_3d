@@ -226,7 +226,8 @@ apps/
   server/         Fastify, jobs, Meshroom, COLMAP, publicacao de artefatos
   web/            React, upload, captura, historico e viewer 3D
 docs/
-  assets/         screenshots tecnicos versionados
+  ARCHITECTURE.md detalhes da arquitetura local
+  VALIDATION.md   criterios e metricas de validacao
 pipelines/        presets Meshroom por cena/perfil
 tests/e2e/        fluxo browser Playwright
 Start-Designer3D.ps1
