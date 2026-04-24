@@ -49,8 +49,8 @@
       "inputs": {
         "input": "{PrepareDenseScene_1.input}",
         "imagesFolder": "{PrepareDenseScene_1.output}",
-        "downscale": 2,
-        "maxTCams": 8,
+        "downscale": 1,
+        "maxTCams": 10,
         "minViewAngle": 2,
         "maxViewAngle": 70,
         "refineScale": 1,

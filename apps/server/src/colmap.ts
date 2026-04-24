@@ -10,6 +10,8 @@ const execFileAsync = promisify(execFile);
 const scriptPath = join(workspaceRoot, "apps", "server", "scripts", "run_colmap_capture.py");
 const MAX_FAILURE_SUMMARY_LENGTH = 2200;
 const MAX_CAPTURED_OUTPUT_LENGTH = 12000;
+const defaultGsplatRoot = resolve(process.env.DESIGNER3D_GSPLAT_ROOT ?? join(process.env.USERPROFILE ?? "", ".designer3d", "gsplat"));
+const defaultGsplatPython = resolve(defaultGsplatRoot, "venv", "Scripts", "python.exe");
 
 export interface ColmapBackend {
   python: string;
@@ -144,7 +146,7 @@ async function isAccessible(path: string): Promise<boolean> {
 }
 
 async function resolvePythonBinary(): Promise<string | null> {
-  for (const candidate of [process.env.PYTHON ?? "", "python", "py"]) {
+  for (const candidate of [process.env.DESIGNER3D_GSPLAT_PYTHON ?? "", defaultGsplatPython, process.env.PYTHON ?? "", "python", "py"]) {
     if (!candidate) {
       continue;
     }
@@ -199,6 +201,27 @@ export function tryParseJsonObject(source: string): Record<string, unknown> | nu
   }
 
   return null;
+}
+
+export function selectColmapPayload(
+  payloads: Array<Record<string, unknown> | null>
+): Record<string, unknown> | null {
+  const available = payloads.filter((payload): payload is Record<string, unknown> => payload !== null);
+  if (!available.length) {
+    return null;
+  }
+
+  const complete = available.find((payload) => payload.status === "ok");
+  if (complete) {
+    return complete;
+  }
+
+  const partial = available.find((payload) => payload.status === "partial");
+  if (partial) {
+    return partial;
+  }
+
+  return available[0] ?? null;
 }
 
 export async function resolveColmapBackend(): Promise<ColmapBackend | null> {
@@ -298,14 +321,12 @@ export async function runColmapCapture(
       throw new Error("COLMAP cancelado pelo usuario.");
     }
 
-    let payload = tryParseJsonObject(stdout) ?? tryParseJsonObject(stderr);
-    if (!payload) {
-      try {
-        payload = tryParseJsonObject(await readFile(join(outputDir, "metrics.json"), "utf8"));
-      } catch {
-        payload = null;
-      }
-    }
+    const payload = selectColmapPayload([
+      tryParseJsonObject(stdout),
+      tryParseJsonObject(stderr),
+      await readJsonPayload(join(outputDir, "metrics.json")),
+      await readJsonPayload(join(outputDir, "partial-metrics.json"))
+    ]);
 
     if (!payload || exitCode === null) {
       const rawReason = summarizeColmapFailureOutput(stdout, stderr, exitCode);
@@ -379,4 +400,12 @@ export async function runColmapCapture(
   }
 
   throw lastError ?? new Error("Falha ao executar a etapa geometrica via pycolmap.");
+}
+
+async function readJsonPayload(path: string): Promise<Record<string, unknown> | null> {
+  try {
+    return tryParseJsonObject(await readFile(path, "utf8"));
+  } catch {
+    return null;
+  }
 }

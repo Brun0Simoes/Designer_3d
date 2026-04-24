@@ -27,6 +27,7 @@ import {
 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MTLLoader } from "three/examples/jsm/loaders/MTLLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import type { JobManifest, MeshAsset, SceneType, StructuredSceneDocument } from "./types";
@@ -102,6 +103,36 @@ function fitCamera(camera: PerspectiveCamera, controls: OrbitControls, object: O
   controls.update();
 }
 
+function fitInteriorCamera(camera: PerspectiveCamera, controls: OrbitControls, object: Object3D): void {
+  const bounds = new Box3().setFromObject(object);
+  const size = bounds.getSize(new Vector3());
+  const center = bounds.getCenter(new Vector3());
+  const maxSize = Math.max(size.x, size.y, size.z) || 1;
+  const eyeHeight = bounds.min.y + size.y * 0.42;
+
+  camera.position.set(center.x - size.x * 0.18, eyeHeight, center.z + size.z * 0.28);
+  camera.near = Math.max(maxSize / 2000, 0.002);
+  camera.far = maxSize * 100;
+  camera.updateProjectionMatrix();
+  controls.target.set(center.x, eyeHeight + size.y * 0.02, center.z - size.z * 0.22);
+  controls.update();
+}
+
+function fitSceneCamera(
+  camera: PerspectiveCamera,
+  controls: OrbitControls,
+  object: Object3D,
+  mode: RenderMode,
+  sceneType: SceneType
+): void {
+  if (mode === "faithful" && sceneType === "interior") {
+    fitInteriorCamera(camera, controls, object);
+    return;
+  }
+
+  fitCamera(camera, controls, object);
+}
+
 function setWireframe(object: Object3D | null, enabled: boolean): void {
   if (!object) {
     return;
@@ -132,7 +163,8 @@ function prepareMaterials(group: Group): void {
 
     const materials = Array.isArray(child.material) ? child.material : [child.material];
     materials.forEach((material) => {
-      material.side = DoubleSide;
+      const materialName = material.name ?? "";
+      material.side = materialName === "exterior_shell" ? DoubleSide : materialName.startsWith("interior_") ? FrontSide : DoubleSide;
       if ("map" in material && material.map) {
         material.map.colorSpace = SRGBColorSpace;
       }
@@ -1186,10 +1218,16 @@ function createFaithfulSupportGuide(source: Group): Group | null {
   return guide;
 }
 
-function buildFaithfulTexturedMesh(source: Group, _sceneType: SceneType): Group {
+function buildFaithfulTexturedMesh(source: Group, sceneType: SceneType): Group {
   const faithful = source.clone(true);
   faithful.name = "faithfulTexturedMesh";
   prepareMaterials(faithful);
+  if (sceneType === "interior") {
+    const supportGuide = createFaithfulSupportGuide(faithful);
+    if (supportGuide) {
+      faithful.add(supportGuide);
+    }
+  }
   return faithful;
 }
 
@@ -1241,6 +1279,19 @@ function syncScenePresentation(
 }
 
 async function loadMeshAsset(asset: MeshAsset): Promise<Group> {
+  if (asset.glbUrl) {
+    try {
+      const gltf = await new GLTFLoader().loadAsync(asset.glbUrl);
+      const group = new Group();
+      group.name = "meshAssetGlb";
+      group.add(gltf.scene);
+      prepareMaterials(group);
+      return group;
+    } catch {
+      // Fall back to OBJ/MTL for legacy assets or conversion failures.
+    }
+  }
+
   const objLoader = new OBJLoader();
   if (asset.mtlUrl) {
     const materials = await new MTLLoader().loadAsync(asset.mtlUrl);
@@ -1361,6 +1412,11 @@ export default function SceneViewer({ manifest, title, sceneType }: SceneViewerP
   const faithfulViewerUrl = manifest?.faithfulAsset.type === "splat" ? manifest.faithfulAsset.viewerUrl : null;
   const realMeshAsset = manifest?.realAsset ?? null;
   const structuredSceneUrl = manifest?.cleanAsset.structuredSceneUrl ?? manifest?.structuredSceneUrl ?? null;
+  const faithfulLabel = manifest?.publishMode === "final" ? "Reconstrucao fiel" : "Malha best-effort";
+  const faithfulSubtitle =
+    manifest?.publishMode === "final"
+      ? "Reconstrucao fotografica texturizada, com ruido visual reduzido."
+      : "Resultado parcial: a malha nao fechou o interior com qualidade final.";
   useEffect(() => {
     setRenderMode("faithful");
   }, [faithfulMeshAsset?.objUrl, sceneType]);
@@ -1479,7 +1535,7 @@ export default function SceneViewer({ manifest, title, sceneType }: SceneViewerP
           setError(`Reconstrucao fiel indisponivel; exibindo reconstrucao real. ${faithfulLoadError}`);
         }
         if (activeGroup) {
-          fitCamera(camera, controls, activeGroup);
+          fitSceneCamera(camera, controls, activeGroup, faithfulObjectRef.current ? renderModeRef.current : "real", sceneType);
         }
       } catch (loadError) {
         setError(loadError instanceof Error ? loadError.message : "Falha ao carregar o modelo.");
@@ -1504,9 +1560,9 @@ export default function SceneViewer({ manifest, title, sceneType }: SceneViewerP
     const controls = controlsRef.current;
     const active = syncScenePresentation(renderMode, wireframe, faithful, original, clean);
     if (camera && controls && active) {
-      fitCamera(camera, controls, active);
+      fitSceneCamera(camera, controls, active, renderMode, sceneType);
     }
-  }, [renderMode, wireframe]);
+  }, [renderMode, wireframe, sceneType]);
 
   const exportGlb = async () => {
     const source =
@@ -1553,9 +1609,9 @@ export default function SceneViewer({ manifest, title, sceneType }: SceneViewerP
         ? cleanObjectRef.current
         : renderMode === "faithful" && faithfulObjectRef.current
           ? faithfulObjectRef.current
-          : originalObjectRef.current;
+        : originalObjectRef.current;
     if (cameraRef.current && controlsRef.current && target) {
-      fitCamera(cameraRef.current, controlsRef.current, target);
+      fitSceneCamera(cameraRef.current, controlsRef.current, target, renderMode, sceneType);
     }
   };
 
@@ -1580,7 +1636,7 @@ export default function SceneViewer({ manifest, title, sceneType }: SceneViewerP
           {(sceneType === "interior" || faithfulModeAvailable) && (
             <small className="viewer-subtitle">
               {renderMode === "faithful"
-                ? "Reconstrucao fotografica texturizada, com ruido visual reduzido."
+                ? faithfulSubtitle
                 : renderMode === "clean"
                   ? "Modo arquitetonico limpo, derivado da malha fotografada."
                   : "Reconstrucao fotografica original do ambiente."}
@@ -1595,7 +1651,7 @@ export default function SceneViewer({ manifest, title, sceneType }: SceneViewerP
               onClick={() => setRenderMode("faithful")}
               disabled={!manifest}
             >
-              Reconstrucao fiel
+              {faithfulLabel}
             </button>
           )}
           {sceneType === "interior" && cleanModeAvailable && (

@@ -52,6 +52,13 @@ export interface SystemStatus {
     available: boolean;
     detail: string;
   };
+  faithfulBackend: {
+    python: string | null;
+    trainScript: string | null;
+    viewerBinary: string | null;
+    available: boolean;
+    detail: string;
+  };
   tailscale: {
     installed: boolean;
     authenticated: boolean;

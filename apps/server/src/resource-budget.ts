@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { statfs } from "node:fs/promises";
 import os from "node:os";
 import { promisify } from "node:util";
-import { workspaceRoot } from "./config.js";
+import { dataRoot, scratchRoot, workspaceRoot } from "./config.js";
 import type { HardwareDowngrade, ResourceBudget } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -12,9 +12,9 @@ function roundGb(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-async function readDiskFreeGb(): Promise<number | null> {
+async function readDiskFreeGb(targetPath: string): Promise<number | null> {
   try {
-    const stats = await statfs(workspaceRoot);
+    const stats = await statfs(targetPath);
     return roundGb((stats.bavail * stats.bsize) / BYTES_PER_GB);
   } catch {
     return null;
@@ -55,13 +55,17 @@ export async function buildMaxNightResourceBudget(): Promise<ResourceBudget> {
   const totalRamGb = roundGb(os.totalmem() / BYTES_PER_GB);
   const freeRamGb = roundGb(os.freemem() / BYTES_PER_GB);
   const gpu = await readNvidiaSmi();
-  const diskFreeGb = await readDiskFreeGb();
+  const processingDiskFreeGb = await readDiskFreeGb(scratchRoot);
+  const artifactDiskFreeGb = await readDiskFreeGb(dataRoot);
+  const usingExternalScratch = scratchRoot !== workspaceRoot;
+  const diskFreeGb = usingExternalScratch ? processingDiskFreeGb : artifactDiskFreeGb;
   const cpuThreads = Math.max(1, Math.min(14, logicalThreads - 2 > 0 ? logicalThreads - 2 : logicalThreads));
   const ramCapGb = Math.min(24, Math.max(8, Math.floor(totalRamGb * 0.72)));
   const vramCapGb = gpu.totalVramGb === null ? null : Math.min(6.2, Math.max(3.5, roundGb(gpu.totalVramGb * 0.78)));
   const freeVram = gpu.freeVramGb ?? gpu.totalVramGb ?? 0;
   const pressureOnVram = vramCapGb !== null && freeVram < 3.2;
   const pressureOnRam = freeRamGb < 10;
+  const diskReserveGb = usingExternalScratch ? 15 : 30;
 
   return {
     mode: "maximo-noturno",
@@ -75,9 +79,9 @@ export async function buildMaxNightResourceBudget(): Promise<ResourceBudget> {
     freeVramGb: gpu.freeVramGb,
     vramCapGb,
     diskFreeGb,
-    diskReserveGb: 30,
+    diskReserveGb,
     colmapMaxImageSize: 2000,
-    colmapFallbackMaxImageSizes: [2000],
+    colmapFallbackMaxImageSizes: [2000, 1800, 1600],
     meshroomDepthMapDownscale: pressureOnVram ? 2 : 1,
     meshroomDepthMapMaxTCams: pressureOnVram ? 8 : 10,
     meshingScale: pressureOnRam ? 0.72 : 1

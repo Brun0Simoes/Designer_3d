@@ -39,9 +39,11 @@ test("createWebTextureAsset caps web diffuse textures and preserves original ref
     const webObj = await readFile(asset.objPath, "utf8");
     const webMtl = await readFile(asset.mtlPath, "utf8");
     assert.match(webObj, /mtllib scene-web\.mtl/);
-    assert.match(webMtl, /map_Kd web-textures\/web-texture\.png/);
+    assert.match(webMtl, /map_Kd web-textures\/web-texture\.(jpg|png)/);
 
-    const webTextureMetadata = await sharp(join(root, "web-textures", "web-texture.png")).metadata();
+    const webTextureFile = webMtl.match(/map_Kd (web-textures\/[^\n]+)/)?.[1];
+    assert.ok(webTextureFile);
+    const webTextureMetadata = await sharp(join(root, webTextureFile.replace(/\//g, "\\"))).metadata();
     assert.ok(Math.max(webTextureMetadata.width ?? 0, webTextureMetadata.height ?? 0) <= WEB_TEXTURE_MAX_SIDE);
   } finally {
     await rm(root, { recursive: true, force: true });

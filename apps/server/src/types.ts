@@ -69,6 +69,13 @@ export interface SystemStatus {
     available: boolean;
     detail: string;
   };
+  faithfulBackend: {
+    python: string | null;
+    trainScript: string | null;
+    viewerBinary: string | null;
+    available: boolean;
+    detail: string;
+  };
   tailscale: TailscaleInfo;
   routes: RouteInfo[];
 }
@@ -261,6 +268,8 @@ export interface ChunkMetric {
   meanReprojectionError: number | null;
   valid: boolean;
   reason: string | null;
+  plan?: string;
+  salvageable?: boolean;
 }
 
 export interface ChunkStats {
@@ -271,6 +280,10 @@ export interface ChunkStats {
   invalidChunks: number;
   validRatio: number;
   mergedFrames: number;
+  coveredImageRatio?: number;
+  salvageableChunks?: number;
+  salvageableFrames?: number;
+  salvageableImageRatio?: number;
   chunks: ChunkMetric[];
 }
 
@@ -322,7 +335,20 @@ export interface TextureStats {
   webMaxTextureSide: number;
   interiorFaceCoverage: number;
   exteriorNeutralizedFaces: number;
+  exteriorTextureLeakRatio: number;
   seamScore: number;
+}
+
+export interface InteriorVolumeStats {
+  source: "meshroom-cameras" | "fallback";
+  cameraCount: number;
+  totalFaces: number;
+  volumeInteriorFaces: number;
+  cameraVisibleInteriorFaces: number;
+  ambiguousInteriorFaces: number;
+  exteriorShellFaces: number;
+  interiorTextureCoverage: number;
+  exteriorTextureLeakRatio: number;
 }
 
 export interface AtlasStats {
@@ -436,6 +462,7 @@ export interface JobDiagnostics {
     referenceFrameConfidence: number;
     removedComponents: number;
     removedFaces: number;
+    interiorVolumeStats: InteriorVolumeStats | null;
   };
   fallbacks: {
     pipeline: string | null;

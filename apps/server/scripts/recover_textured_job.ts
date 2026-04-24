@@ -127,6 +127,7 @@ async function main(): Promise<void> {
   }
 
   const evaluation = await evaluateArtifactCandidates({
+    sceneType: job.sceneType,
     modelDir,
     meshCandidates: [
       {

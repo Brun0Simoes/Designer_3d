@@ -16,8 +16,12 @@ MAX_MAPPING_THREADS = 12
 INTERIOR_CHUNK_MIN_REGISTERED_RATIO = 0.70
 INTERIOR_CHUNK_MIN_POINT_COUNT = 2000
 INTERIOR_CHUNK_MAX_REPROJECTION_ERROR = 1.5
-ENABLE_TRANSITIVE_MATCHING = os.environ.get("DESIGNER3D_ENABLE_TRANSITIVE_MATCHING") == "1"
-MAX_TRANSITIVE_MATCHING_IMAGES = 20
+INTERIOR_SALVAGE_MIN_REGISTERED_RATIO = 0.42
+INTERIOR_SALVAGE_MIN_POINT_COUNT = 1500
+INTERIOR_SALVAGE_MAX_REPROJECTION_ERROR = 1.6
+ENABLE_TRANSITIVE_MATCHING = os.environ.get("DESIGNER3D_ENABLE_TRANSITIVE_MATCHING", "1") != "0"
+MAX_TRANSITIVE_MATCHING_IMAGES = 128
+MAX_EXHAUSTIVE_REFINEMENT_IMAGES = 48
 
 # ---------------------------------------------------------------------------
 # Per-scene configuration
@@ -127,20 +131,49 @@ def registered_image_names(reconstruction) -> list[str]:
     return sorted(set(names))
 
 
-def create_chunks(image_files: list[Path], chunk_size: int, overlap: int) -> list[list[Path]]:
+def create_chunk_windows(
+    image_files: list[Path], chunk_size: int, overlap: int, offset: int, label: str
+) -> list[tuple[str, int, int, int, list[Path]]]:
     if len(image_files) <= chunk_size:
-        return [image_files]
+        return [(label, 0, chunk_size, overlap, image_files)]
+
     step = max(1, chunk_size - overlap)
-    chunks: list[list[Path]] = []
-    start = 0
+    chunks: list[tuple[str, int, int, int, list[Path]]] = []
+    start = max(0, min(offset, len(image_files) - 1))
     while start < len(image_files):
         chunk = image_files[start:start + chunk_size]
         if len(chunk) >= max(8, min(chunk_size, 12)):
-            chunks.append(chunk)
+            chunks.append((label, start, chunk_size, overlap, chunk))
         if start + chunk_size >= len(image_files):
             break
         start += step
     return chunks
+
+
+def build_chunk_candidates(image_files: list[Path], chunk_size: int, overlap: int) -> list[tuple[str, int, int, int, list[Path]]]:
+    seen: set[tuple[int, int]] = set()
+    candidates: list[tuple[str, int, int, int, list[Path]]] = []
+
+    def register(size: int, local_overlap: int, offset: int, label: str) -> None:
+        for candidate in create_chunk_windows(image_files, size, local_overlap, offset, label):
+            _, start, _, _, chunk = candidate
+            key = (start, len(chunk))
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(candidate)
+
+    register(chunk_size, overlap, 0, "primary")
+    if len(image_files) > chunk_size:
+        primary_half_step = max(1, (chunk_size - overlap) // 2)
+        register(chunk_size, overlap, primary_half_step, "shifted")
+        fallback_size = max(16, chunk_size - 6)
+        fallback_overlap = min(fallback_size - 4, max(6, overlap - 2))
+        register(fallback_size, fallback_overlap, 0, "salvage")
+        fallback_half_step = max(1, (fallback_size - fallback_overlap) // 2)
+        register(fallback_size, fallback_overlap, fallback_half_step, "salvage-shifted")
+
+    return candidates
 
 
 def try_transitive_matching(database_path: Path, matching_options, device, image_count: int) -> bool:
@@ -165,6 +198,10 @@ def try_transitive_matching(database_path: Path, matching_options, device, image
             return False
     except Exception:
         return False
+
+
+def should_run_exhaustive_refinement(scene_type: str, image_count: int) -> bool:
+    return scene_type == "interior" and image_count <= MAX_EXHAUSTIVE_REFINEMENT_IMAGES
 
 
 def run_mapping_for_images(
@@ -226,6 +263,15 @@ def run_mapping_for_images(
             device=device,
         )
         try_transitive_matching(database_path, matching_options, device, len(image_files))
+        if should_run_exhaustive_refinement(scene_type, len(image_files)):
+            pairing_options = pycolmap.ExhaustivePairingOptions()
+            pairing_options.block_size = max(8, min(len(image_files), cfg["block_size"]))
+            pycolmap.match_exhaustive(
+                str(database_path),
+                matching_options=matching_options,
+                pairing_options=pairing_options,
+                device=device,
+            )
     else:
         pairing_options = pycolmap.ExhaustivePairingOptions()
         pairing_options.block_size = cfg["block_size"]
@@ -252,10 +298,11 @@ def run_mapping_for_images(
     return best_id, best, sparse_root / str(best_id)
 
 
-def summarize_chunk(index: int, chunk: list[Path], result) -> dict:
+def summarize_chunk(index: int, plan: str, chunk: list[Path], result) -> dict:
     if result is None:
         return {
             "index": index,
+            "plan": plan,
             "startFrame": chunk[0].name if chunk else "",
             "endFrame": chunk[-1].name if chunk else "",
             "inputImages": len(chunk),
@@ -264,6 +311,7 @@ def summarize_chunk(index: int, chunk: list[Path], result) -> dict:
             "pointCount": 0,
             "meanReprojectionError": None,
             "valid": False,
+            "salvageable": False,
             "reason": "chunk-sem-mapa"
         }
 
@@ -277,11 +325,17 @@ def summarize_chunk(index: int, chunk: list[Path], result) -> dict:
         points >= INTERIOR_CHUNK_MIN_POINT_COUNT and
         reprojection <= INTERIOR_CHUNK_MAX_REPROJECTION_ERROR
     )
+    salvageable = (
+        ratio >= INTERIOR_SALVAGE_MIN_REGISTERED_RATIO and
+        points >= INTERIOR_SALVAGE_MIN_POINT_COUNT and
+        reprojection <= INTERIOR_SALVAGE_MAX_REPROJECTION_ERROR
+    )
     reason = None
     if not valid:
         reason = f"ratio={ratio:.2f}, points={points}, reprojection={reprojection:.2f}"
     return {
         "index": index,
+        "plan": plan,
         "startFrame": chunk[0].name if chunk else "",
         "endFrame": chunk[-1].name if chunk else "",
         "inputImages": len(chunk),
@@ -290,6 +344,7 @@ def summarize_chunk(index: int, chunk: list[Path], result) -> dict:
         "pointCount": points,
         "meanReprojectionError": reprojection,
         "valid": valid,
+        "salvageable": salvageable,
         "reason": reason
     }
 
@@ -598,9 +653,9 @@ def main() -> int:
     use_gpu = gpu_available
     dynamic_min = min(cfg["min_model_size"], max(3, len(image_files) // 3))
     match_strategy = (
-        "sequential+loop-closure+transitive-opt-in"
+        "sequential+loop-closure+transitive+adaptive-chunking"
         if cfg["use_sequential"] and ENABLE_TRANSITIVE_MATCHING
-        else "sequential+loop-closure+safe-chunking"
+        else "sequential+loop-closure+adaptive-chunking"
         if cfg["use_sequential"]
         else "exhaustive"
     )
@@ -618,17 +673,19 @@ def main() -> int:
     )
 
     chunk_stats = None
+    selected_chunk_names: set[str] = set()
     if scene_type == "interior":
-        chunks = create_chunks(image_files, max(8, args.chunk_size), max(0, args.chunk_overlap))
+        chunk_candidates = build_chunk_candidates(image_files, max(8, args.chunk_size), max(0, args.chunk_overlap))
         chunk_threads = max(1, min(cpu_budget, 6))
         chunk_metrics = []
-        merged_names: set[str] = set()
+        valid_names: set[str] = set()
+        salvageable_names: set[str] = set()
 
         print(
-            f"[colmap] interior chunks={len(chunks)}, chunk_size={args.chunk_size}, overlap={args.chunk_overlap}",
+            f"[colmap] interior chunks={len(chunk_candidates)}, chunk_size={args.chunk_size}, overlap={args.chunk_overlap}",
             flush=True,
         )
-        for index, chunk in enumerate(chunks):
+        for index, (plan, _, _, _, chunk) in enumerate(chunk_candidates):
             try:
                 result, _ = run_mapping_with_fallback(
                     chunk,
@@ -644,23 +701,46 @@ def main() -> int:
             except Exception as chunk_err:
                 print(f"[colmap] chunk {index} invalid ({chunk_err})", flush=True)
                 result = None
-            metric = summarize_chunk(index, chunk, result)
+            metric = summarize_chunk(index, plan, chunk, result)
             chunk_metrics.append(metric)
-            if result is not None and metric["valid"]:
+            if result is not None:
                 _, reconstruction, _ = result
-                merged_names.update(registered_image_names(reconstruction))
+                names = registered_image_names(reconstruction)
+                if metric["valid"]:
+                    valid_names.update(names)
+                if metric["salvageable"]:
+                    salvageable_names.update(names)
+            executed_chunks = len(chunk_metrics)
+            valid_chunks = sum(1 for item in chunk_metrics if item["valid"])
+            chunk_coverage = len(valid_names) / max(len(image_files), 1)
+            salvageable_coverage = len(salvageable_names) / max(len(image_files), 1)
+            print(
+                f"[colmap] chunk-progress executed={executed_chunks}/{len(chunk_candidates)}, "
+                f"valid={valid_chunks}, valid_coverage={chunk_coverage:.2f}, "
+                f"salvageable_coverage={salvageable_coverage:.2f}",
+                flush=True,
+            )
 
         valid_chunks = sum(1 for metric in chunk_metrics if metric["valid"])
+        salvageable_chunks = sum(1 for metric in chunk_metrics if metric["salvageable"])
+        chunk_coverage = len(valid_names) / max(len(image_files), 1)
+        salvageable_coverage = len(salvageable_names) / max(len(image_files), 1)
+        executed_chunk_count = len(chunk_metrics)
         chunk_stats = {
             "chunkSize": args.chunk_size,
             "overlap": args.chunk_overlap,
-            "totalChunks": len(chunks),
+            "totalChunks": executed_chunk_count,
             "validChunks": valid_chunks,
-            "invalidChunks": len(chunks) - valid_chunks,
-            "validRatio": valid_chunks / max(len(chunks), 1),
-            "mergedFrames": len(merged_names),
+            "invalidChunks": executed_chunk_count - valid_chunks,
+            "validRatio": valid_chunks / max(executed_chunk_count, 1),
+            "mergedFrames": len(valid_names),
+            "coveredImageRatio": chunk_coverage,
+            "salvageableChunks": salvageable_chunks,
+            "salvageableFrames": len(salvageable_names),
+            "salvageableImageRatio": salvageable_coverage,
             "chunks": chunk_metrics,
         }
+        selected_chunk_names = valid_names if valid_names else salvageable_names
         partial_metrics_path.write_text(
             json.dumps(
                 {
@@ -676,7 +756,7 @@ def main() -> int:
                     "captureDir": str(capture_dir),
                     "sparsePath": None,
                     "pointsPlyPath": None,
-                    "registeredImageNames": sorted(merged_names),
+                    "registeredImageNames": sorted(selected_chunk_names),
                     "chunkStats": chunk_stats,
                     "mergeConfidence": 0,
                     "matchStrategy": match_strategy,

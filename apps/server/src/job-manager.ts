@@ -14,7 +14,7 @@ import {
 } from "./acceptance-gate.js";
 import { evaluateArtifactCandidates } from "./artifact-candidate-evaluator.js";
 import { runColmapCapture, resolveColmapBackend, type ColmapCaptureMetrics } from "./colmap.js";
-import { jobsDir, maxRetainedCaptureSessions, maxRetainedJobs, workspaceRoot } from "./config.js";
+import { jobsDir, maxRetainedCaptureSessions, maxRetainedJobs, scratchJobsDir, workspaceRoot } from "./config.js";
 import {
   cloneFile,
   copyDirectoryRecursive,
@@ -30,6 +30,7 @@ import {
 import { resolveGaussianSplatExecutable, tryGenerateGaussianSplat } from "./gaussian-splat.js";
 import { migrateLoadedJobRecord } from "./job-record-migration.js";
 import { buildMeshroomArgs, isSupportedImageFile, resolveMeshroomExecutable } from "./meshroom.js";
+import { findMeshroomCameraPoseSet } from "./meshroom-camera-poses.js";
 import { prepareFaithfulMeshArtifact } from "./mesh-cleaner.js";
 import { classifyMeshroomFailure } from "./job-diagnostics.js";
 import {
@@ -306,6 +307,7 @@ export function generateJobId(): string {
 
 function createJobRecord(jobId: string, name: string, sceneType: SceneType, uploadImages: UploadImage[]): JobRecord {
   const baseDir = join(jobsDir, jobId);
+  const scratchBaseDir = join(scratchJobsDir, jobId);
   return {
     id: jobId,
     name: name.trim() || `Reconstrucao ${new Date().toLocaleString("pt-BR")}`,
@@ -321,7 +323,7 @@ function createJobRecord(jobId: string, name: string, sceneType: SceneType, uplo
     error: null,
     logs: ["Job criado e aguardando execucao."],
     inputDir: join(baseDir, "inputs"),
-    workspaceDir: join(baseDir, "workspace"),
+    workspaceDir: join(scratchBaseDir, "workspace"),
     artifactsDir: join(baseDir, "artifacts"),
     uploadImages,
     diagnostics: null,
@@ -686,7 +688,11 @@ export class JobManager {
     await removeDirectory(processingDir);
     await ensureDir(processingDir);
 
-    const selectedFrames = job.diagnostics.frames.filter((frame) => frame.decision !== "discarded");
+    const structuralFrames = job.diagnostics.frames.filter((frame) => frame.decision === "kept");
+    const selectedFrames =
+      structuralFrames.length >= 8
+        ? structuralFrames
+        : job.diagnostics.frames.filter((frame) => frame.decision !== "discarded");
     if (selectedFrames.length < 8) {
       throw new Error("A filtragem automatica reduziu demais o conjunto; envie mais quadros neutros para continuar.");
     }
@@ -698,7 +704,9 @@ export class JobManager {
     await this.update(
       jobId,
       {},
-      `Entrada filtrada preparada: ${selectedFrames.length} quadros para processamento (${job.diagnostics.summary.keptImages} mantidos + ${job.diagnostics.summary.auxiliaryImages} auxiliares).`
+      structuralFrames.length >= 8
+        ? `Entrada geometrica preparada: ${selectedFrames.length} quadros estruturais para o COLMAP (${job.diagnostics.summary.keptImages} mantidos, ${job.diagnostics.summary.auxiliaryImages} auxiliares reservados para suporte visual).`
+        : `Entrada filtrada preparada: ${selectedFrames.length} quadros para processamento (${job.diagnostics.summary.keptImages} mantidos + ${job.diagnostics.summary.auxiliaryImages} auxiliares).`
     );
 
     return processingDir;
@@ -1258,7 +1266,12 @@ export class JobManager {
 
     const profile = latest.diagnostics?.activeProfile ?? "quality";
     try {
-      const prepared = await this.prepareArtifacts(jobId);
+      await this.update(
+        jobId,
+        {},
+        "Recuperacao: pulando nova tentativa de Gaussian Splatting e finalizando a publicacao com a malha existente."
+      );
+      const prepared = await this.prepareArtifacts(jobId, { skipSplat: true });
       if (prepared.rejection) {
         await this.rejectJob(jobId, prepared.rejection.category, prepared.rejection.reason, prepared.rejection.reason);
         return;
@@ -1360,7 +1373,7 @@ export class JobManager {
     return result;
   }
 
-  private async prepareArtifacts(jobId: string): Promise<PreparedArtifacts> {
+  private async prepareArtifacts(jobId: string, options?: { skipSplat?: boolean }): Promise<PreparedArtifacts> {
     const job = this.jobs.get(jobId);
     if (!job) {
       throw new Error("Job nao encontrado.");
@@ -1411,7 +1424,23 @@ export class JobManager {
       }
     }
 
-    const faithfulMesh = await prepareFaithfulMeshArtifact(copiedRealObj, modelDir, job.sceneType);
+    const meshroomCameraPoses = job.sceneType === "interior" ? await findMeshroomCameraPoseSet(job.workspaceDir) : null;
+    if (job.sceneType === "interior" && !meshroomCameraPoses) {
+      await this.update(
+        job.id,
+        {
+          diagnostics: withFallbackDiagnostics(
+            this.jobs.get(job.id)?.diagnostics ?? job.diagnostics,
+            "pipeline",
+            "classificacao interior/casca sem cameras.sfm -> best-effort"
+          )
+        },
+        "Aviso: cameras.sfm do Meshroom nao encontrado; preservando faces ambiguas como interior."
+      );
+    }
+    const faithfulMesh = await prepareFaithfulMeshArtifact(copiedRealObj, modelDir, job.sceneType, {
+      cameraPoses: meshroomCameraPoses
+    });
     const faithfulMtlPath = join(modelDir, `${basename(faithfulMesh.objPath, extname(faithfulMesh.objPath))}.mtl`);
     const faithfulUsesOwnMtl = await pathExists(faithfulMtlPath);
     const faithfulResolvedMtlPath = faithfulUsesOwnMtl ? faithfulMtlPath : ((await pathExists(realMtlPath)) ? realMtlPath : null);
@@ -1456,7 +1485,7 @@ export class JobManager {
     let cleanGlbUrl: string | null = null;
     const referenceFrame = structuredScene?.referenceFrame ?? faithfulMesh.referenceFrame ?? null;
     const currentPublishMode = this.jobs.get(job.id)?.diagnostics?.publishMode ?? job.diagnostics?.publishMode ?? "final";
-    const referenceGate = decideReferenceFramePublishMode(job.sceneType, currentPublishMode, referenceFrame);
+    let referenceGate = decideReferenceFramePublishMode(job.sceneType, currentPublishMode, referenceFrame);
     if (structuredScene && referenceGate.accepted) {
       try {
         const cleanObj = await exportStructuredSceneToObj(structuredScene, modelDir);
@@ -1475,10 +1504,11 @@ export class JobManager {
         : await buildSurfaceCloudFromObj(faithfulMesh.objPath, job.sceneType, join(modelDir, "surface-cloud.ply"));
     const surfaceCloudUrl = surfaceCloud ? `/api/jobs/${job.id}/artifacts/model/surface-cloud.ply` : null;
 
-    const splatExecutable = await resolveGaussianSplatExecutable();
+    const skipSplat = options?.skipSplat ?? false;
+    const splatExecutable = skipSplat ? null : await resolveGaussianSplatExecutable();
     const colmapCaptureDir = join(getColmapWorkspace(job), "capture");
     const splatArtifact =
-      (await pathExists(colmapCaptureDir))
+      !skipSplat && (await pathExists(colmapCaptureDir))
         ? await tryGenerateGaussianSplat(splatExecutable, colmapCaptureDir, job.artifactsDir)
         : null;
     if (!splatArtifact && splatExecutable) {
@@ -1487,7 +1517,7 @@ export class JobManager {
         {
           diagnostics: withFallbackDiagnostics(this.jobs.get(job.id)?.diagnostics ?? job.diagnostics, "faithful", "splat -> mesh")
         },
-        "Gaussian Splatting nao convergiu neste conjunto; mantendo a malha fiel publicada."
+        "Gaussian Splatting nao convergiu neste conjunto; Meshroom sera publicado somente como best-effort."
       );
     } else if (!splatArtifact) {
       await this.update(
@@ -1495,11 +1525,12 @@ export class JobManager {
         {
           diagnostics: withFallbackDiagnostics(this.jobs.get(job.id)?.diagnostics ?? job.diagnostics, "faithful", "splat indisponivel -> mesh")
         },
-        "Backend de Gaussian Splatting nao encontrado; usando a malha fiel otimizada."
+        "Backend de Gaussian Splatting nao encontrado; Meshroom sera publicado somente como best-effort."
       );
     }
 
     const artifactEvaluation = await evaluateArtifactCandidates({
+      sceneType: job.sceneType,
       modelDir,
       meshCandidates: [
         {
@@ -1530,7 +1561,7 @@ export class JobManager {
             id: "splat",
             label: "Gaussian Splatting",
             splatPath: splatArtifact.splatPath,
-            viewerUrl: null
+            viewerUrl: splatArtifact.viewerPath ? toArtifactUrl(job.id, job.artifactsDir, splatArtifact.viewerPath) : null
           }
         : null,
       atlasStats: webTextureAsset?.atlasStats ?? {
@@ -1540,8 +1571,30 @@ export class JobManager {
         preservedOriginalTextures: 0
       },
       removedComponents: faithfulMesh.removedComponents,
-      removedFaces: faithfulMesh.removedFaces
+      removedFaces: faithfulMesh.removedFaces,
+      interiorVolumeStats: faithfulMesh.interiorVolumeStats
     });
+
+    if (job.sceneType === "interior" && referenceGate.publishMode === "final" && artifactEvaluation.selectedCandidate !== "splat") {
+      referenceGate = {
+        accepted: true,
+        publishMode: "best-effort",
+        confidenceLabel: "media",
+        category: null,
+        reason: "Interior sem splat renderizavel: Meshroom fica apenas como best-effort, nao como reconstrucao fiel final."
+      };
+      await this.update(
+        job.id,
+        {
+          diagnostics: withFallbackDiagnostics(
+            this.jobs.get(job.id)?.diagnostics ?? job.diagnostics,
+            "faithful",
+            "splat indisponivel -> Meshroom best-effort"
+          )
+        },
+        referenceGate.reason ?? undefined
+      );
+    }
 
     let selectedFaithfulGlbUrl = faithfulGlbUrl;
     const selectedFaithfulMtlPath = artifactEvaluation.selectedMesh.mtlPath;
@@ -1561,14 +1614,14 @@ export class JobManager {
 
     await this.update(job.id, {}, artifactEvaluation.decisionReason);
 
-    const faithfulAsset: FaithfulAsset = splatArtifact
+    const faithfulAsset: FaithfulAsset = artifactEvaluation.selectedSplat && splatArtifact
       ? {
           type: "splat",
           splatUrl: toArtifactUrl(job.id, job.artifactsDir, splatArtifact.splatPath),
           previewImageUrl: splatArtifact.previewImagePath
             ? toArtifactUrl(job.id, job.artifactsDir, splatArtifact.previewImagePath)
             : null,
-          viewerUrl: null,
+          viewerUrl: splatArtifact.viewerPath ? toArtifactUrl(job.id, job.artifactsDir, splatArtifact.viewerPath) : null,
           fallbackMesh: {
             type: "mesh",
             objUrl: `/api/jobs/${job.id}/artifacts/model/${encodeURIComponent(basename(artifactEvaluation.selectedMesh.objPath))}`,
@@ -1611,7 +1664,8 @@ export class JobManager {
     const diagnosticsWithGeometry = withGeometryDiagnostics(this.jobs.get(job.id)?.diagnostics ?? job.diagnostics, {
       referenceFrameConfidence: referenceFrame?.confidence ?? 0,
       removedComponents: faithfulMesh.removedComponents,
-      removedFaces: faithfulMesh.removedFaces
+      removedFaces: faithfulMesh.removedFaces,
+      interiorVolumeStats: faithfulMesh.interiorVolumeStats
     });
     const diagnosticsWithArtifacts = withArtifactDiagnostics(diagnosticsWithGeometry, {
       textureStats: artifactEvaluation.textureStats,
@@ -1688,6 +1742,7 @@ export class JobManager {
     await new Promise<void>((resolvePromise, rejectPromise) => {
       const output = createWriteStream(zipPath);
       const archive = archiver("zip", { store: true, zlib: { level: 0 } });
+      output.on("error", (error: Error) => rejectPromise(error));
       output.on("close", () => resolvePromise());
       archive.on("error", (error: Error) => rejectPromise(error));
       archive.pipe(output);
@@ -1794,6 +1849,10 @@ export class JobManager {
     for (const job of removable) {
       this.jobs.delete(job.id);
       await removeDirectory(join(jobsDir, job.id));
+      const scratchJobDir = dirname(job.workspaceDir);
+      if (scratchJobDir !== join(jobsDir, job.id)) {
+        await removeDirectory(scratchJobDir);
+      }
     }
   }
 

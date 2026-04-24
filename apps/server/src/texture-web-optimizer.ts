@@ -10,7 +10,7 @@ export interface WebTextureAsset {
   atlasStats: AtlasStats;
 }
 
-export const WEB_TEXTURE_MAX_SIDE = 8192;
+export const WEB_TEXTURE_MAX_SIDE = 4096;
 
 const TEXTURE_DIRECTIVES = new Set(["map_kd", "map_ka", "map_ke"]);
 const SUPPORTED_TEXTURE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"]);
@@ -43,11 +43,14 @@ function rewriteObjMtllib(rawObj: string, mtlName: string): string {
   return lines.join("\n");
 }
 
-async function writeWebTexture(sourcePath: string, targetPath: string): Promise<{
+async function writeWebTexture(
+  sourcePath: string,
+  targetPath: string,
+  metadata: sharp.Metadata
+): Promise<{
   downscaled: boolean;
   maxSide: number;
 }> {
-  const metadata = await sharp(sourcePath, { failOn: "none", limitInputPixels: false }).metadata();
   const width = metadata.width ?? 0;
   const height = metadata.height ?? 0;
   const maxSide = Math.max(width, height);
@@ -56,7 +59,12 @@ async function writeWebTexture(sourcePath: string, targetPath: string): Promise<
     return { downscaled: false, maxSide: 0 };
   }
 
-  if (maxSide <= WEB_TEXTURE_MAX_SIDE) {
+  const sourceExtension = extname(sourcePath).toLowerCase();
+  const targetExtension = extname(targetPath).toLowerCase();
+  const requiresResize = maxSide > WEB_TEXTURE_MAX_SIDE;
+  const requiresTranscode = sourceExtension !== targetExtension;
+
+  if (!requiresResize && !requiresTranscode) {
     await copyFile(sourcePath, targetPath);
     return { downscaled: false, maxSide };
   }
@@ -72,17 +80,17 @@ async function writeWebTexture(sourcePath: string, targetPath: string): Promise<
 
   const extension = extname(targetPath).toLowerCase();
   if (extension === ".jpg" || extension === ".jpeg") {
-    pipeline = pipeline.jpeg({ quality: 94, mozjpeg: true });
+    pipeline = pipeline.jpeg({ quality: 88, mozjpeg: true });
   } else if (extension === ".webp") {
-    pipeline = pipeline.webp({ quality: 94 });
+    pipeline = pipeline.webp({ quality: 88 });
   } else if (extension === ".tif" || extension === ".tiff") {
-    pipeline = pipeline.tiff({ quality: 94 });
+    pipeline = pipeline.tiff({ quality: 88 });
   } else {
-    pipeline = pipeline.png({ compressionLevel: 4, adaptiveFiltering: false });
+    pipeline = pipeline.png({ compressionLevel: 6, adaptiveFiltering: true });
   }
 
   await pipeline.toFile(targetPath);
-  return { downscaled: true, maxSide: WEB_TEXTURE_MAX_SIDE };
+  return { downscaled: requiresResize || requiresTranscode, maxSide: Math.min(maxSide, WEB_TEXTURE_MAX_SIDE) };
 }
 
 export async function createWebTextureAsset(
@@ -122,9 +130,12 @@ export async function createWebTextureAsset(
 
       let targetRef = textureMap.get(sourceTexturePath);
       if (!targetRef) {
-        const targetName = `web-${basename(sourceTexturePath)}`;
+        const metadata = await sharp(sourceTexturePath, { failOn: "none", limitInputPixels: false }).metadata();
+        const hasAlpha = metadata.hasAlpha ?? false;
+        const targetExtension = hasAlpha ? ".png" : ".jpg";
+        const targetName = `web-${basename(sourceTexturePath, extname(sourceTexturePath))}${targetExtension}`;
         const targetPath = join(webTextureDir, targetName);
-        const result = await writeWebTexture(sourceTexturePath, targetPath);
+        const result = await writeWebTexture(sourceTexturePath, targetPath, metadata);
         const size = await stat(targetPath);
         targetRef = `web-textures/${targetName}`.replace(/\\/g, "/");
         textureMap.set(sourceTexturePath, targetRef);

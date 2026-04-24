@@ -1,6 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
-import type { ReferenceFrame, SceneType } from "./types.js";
+import type { MeshroomCameraPoseSet } from "./meshroom-camera-poses.js";
+import type { InteriorVolumeStats, ReferenceFrame, SceneType } from "./types.js";
 
 interface Vertex3 {
   x: number;
@@ -35,6 +36,23 @@ interface ComponentStats {
   coverage: number;
 }
 
+interface InteriorComponentStats extends ComponentStats {
+  cameraSupportTotal: number;
+  cameraVisibleFaces: number;
+  volumeFaces: number;
+  ambiguousFaces: number;
+}
+
+interface Bounds3 {
+  min: Vertex3;
+  max: Vertex3;
+}
+
+interface CameraView {
+  center: Vertex3;
+  forward: Vertex3 | null;
+}
+
 interface ParsedObj {
   mtllibs: string[];
   vertices: Vertex3[];
@@ -50,6 +68,11 @@ export interface FaithfulMeshArtifact {
   removedFaces: number;
   keptFaces: number;
   referenceFrame: ReferenceFrame | null;
+  interiorVolumeStats: InteriorVolumeStats | null;
+}
+
+export interface PrepareFaithfulMeshOptions {
+  cameraPoses?: MeshroomCameraPoseSet | null;
 }
 
 function quantile(values: number[], ratio: number): number {
@@ -173,10 +196,16 @@ function parseObj(raw: string): ParsedObj {
   return { mtllibs, vertices, texCoords, normals, faces };
 }
 
-function formatVertexReference(ref: FaceVertexRef, vMap: Map<number, number>, vtMap: Map<number, number>, vnMap: Map<number, number>): string {
+function formatVertexReference(
+  ref: FaceVertexRef,
+  vMap: Map<number, number>,
+  vtMap: Map<number, number>,
+  vnMap: Map<number, number>,
+  includeNormal = true
+): string {
   const mappedV = vMap.get(ref.v) ?? 0;
   const mappedVt = ref.vt ? vtMap.get(ref.vt) ?? 0 : 0;
-  const mappedVn = ref.vn ? vnMap.get(ref.vn) ?? 0 : 0;
+  const mappedVn = includeNormal && ref.vn ? vnMap.get(ref.vn) ?? 0 : 0;
 
   if (mappedVt && mappedVn) {
     return `${mappedV}/${mappedVt}/${mappedVn}`;
@@ -195,10 +224,11 @@ function formatFaceReferences(
   vMap: Map<number, number>,
   vtMap: Map<number, number>,
   vnMap: Map<number, number>,
-  reverse = false
+  reverse = false,
+  includeNormals = true
 ): string {
   const refs = reverse ? [...face.vertices].reverse() : face.vertices;
-  return refs.map((ref) => formatVertexReference(ref, vMap, vtMap, vnMap)).join(" ");
+  return refs.map((ref) => formatVertexReference(ref, vMap, vtMap, vnMap, includeNormals)).join(" ");
 }
 
 function sanitizeMaterialName(name: string): string {
@@ -295,6 +325,362 @@ function isExteriorInteriorSurface(
   const mostlyVertical = Math.abs(normalUnit.y) < 0.72;
 
   return mostlyVertical && (nearXBoundary || nearZBoundary) && outwardDot > 0.18;
+}
+
+type InteriorFaceClass = "volume-interior" | "camera-visible-interior" | "ambiguous-interior" | "exterior-shell";
+
+interface InteriorFaceClassification {
+  kind: InteriorFaceClass;
+  cameraSupport: number;
+}
+
+interface InteriorVolumeClassifier {
+  source: "meshroom-cameras" | "fallback";
+  cameraCount: number;
+  cameraCenters: Vertex3[];
+  cameraViews: CameraView[];
+  interiorBounds: Bounds3;
+  roomDiagonal: number;
+  closeSupportDistance: number;
+  shellDistance: number;
+  floorY: number;
+  ceilingY: number;
+  verticalShellMargin: number;
+}
+
+function boundsSpan(bounds: Bounds3): Vertex3 {
+  return {
+    x: Math.max(bounds.max.x - bounds.min.x, 0),
+    y: Math.max(bounds.max.y - bounds.min.y, 0),
+    z: Math.max(bounds.max.z - bounds.min.z, 0)
+  };
+}
+
+function distance(left: Vertex3, right: Vertex3): number {
+  return Math.hypot(left.x - right.x, left.y - right.y, left.z - right.z);
+}
+
+function normalize(vector: Vertex3): Vertex3 | null {
+  const length = Math.hypot(vector.x, vector.y, vector.z);
+  if (length <= Number.EPSILON) {
+    return null;
+  }
+  return {
+    x: vector.x / length,
+    y: vector.y / length,
+    z: vector.z / length
+  };
+}
+
+function cameraForwardFromRotation(rotation: number[]): Vertex3 | null {
+  if (rotation.length < 9) {
+    return null;
+  }
+
+  return normalize({
+    x: rotation[2] ?? 0,
+    y: rotation[5] ?? 0,
+    z: rotation[8] ?? 0
+  });
+}
+
+function distanceOutsideBounds(point: Vertex3, bounds: Bounds3): number {
+  const dx = point.x < bounds.min.x ? bounds.min.x - point.x : point.x > bounds.max.x ? point.x - bounds.max.x : 0;
+  const dy = point.y < bounds.min.y ? bounds.min.y - point.y : point.y > bounds.max.y ? point.y - bounds.max.y : 0;
+  const dz = point.z < bounds.min.z ? bounds.min.z - point.z : point.z > bounds.max.z ? point.z - bounds.max.z : 0;
+  return Math.hypot(dx, dy, dz);
+}
+
+function isInsideBounds(point: Vertex3, bounds: Bounds3): boolean {
+  return (
+    point.x >= bounds.min.x &&
+    point.x <= bounds.max.x &&
+    point.y >= bounds.min.y &&
+    point.y <= bounds.max.y &&
+    point.z >= bounds.min.z &&
+    point.z <= bounds.max.z
+  );
+}
+
+function isNearWorldBoundary(point: Vertex3, worldMin: Vertex3, worldMax: Vertex3): boolean {
+  const spanX = Math.max(worldMax.x - worldMin.x, 1);
+  const spanY = Math.max(worldMax.y - worldMin.y, 1);
+  const spanZ = Math.max(worldMax.z - worldMin.z, 1);
+  const marginX = spanX * 0.08;
+  const marginY = spanY * 0.06;
+  const marginZ = spanZ * 0.08;
+  return (
+    point.x <= worldMin.x + marginX ||
+    point.x >= worldMax.x - marginX ||
+    point.y <= worldMin.y + marginY ||
+    point.y >= worldMax.y - marginY ||
+    point.z <= worldMin.z + marginZ ||
+    point.z >= worldMax.z - marginZ
+  );
+}
+
+function buildInteriorVolumeClassifier(
+  cameraPoses: MeshroomCameraPoseSet | null | undefined,
+  worldMin: Vertex3,
+  worldMax: Vertex3,
+  referenceFrame: ReferenceFrame | null
+): InteriorVolumeClassifier {
+  const worldBounds = { min: worldMin, max: worldMax };
+  const worldSpan = boundsSpan(worldBounds);
+  const worldDiagonal = Math.max(Math.hypot(worldSpan.x, worldSpan.y, worldSpan.z), 1);
+
+  if (!cameraPoses?.cameras.length) {
+    return {
+      source: "fallback",
+      cameraCount: 0,
+      cameraCenters: [],
+      cameraViews: [],
+      interiorBounds: worldBounds,
+      roomDiagonal: worldDiagonal,
+      closeSupportDistance: worldDiagonal * 0.16,
+      shellDistance: worldDiagonal * 0.12,
+      floorY: worldMin.y,
+      ceilingY: worldMax.y,
+      verticalShellMargin: Math.max(worldSpan.y * 0.08, 0.04)
+    };
+  }
+
+  const cameraSpan = boundsSpan(cameraPoses.bounds);
+  const padX = Math.max(cameraSpan.x * 0.15, worldSpan.x * 0.06, 0.08);
+  const padZ = Math.max(cameraSpan.z * 0.15, worldSpan.z * 0.06, 0.08);
+  const roomHeight = Math.max(referenceFrame?.roomHeight ?? worldSpan.y, 0.5);
+  const yMin = referenceFrame ? referenceFrame.floorY - roomHeight * 0.08 : cameraPoses.bounds.min.y - Math.max(cameraSpan.y * 0.08, worldSpan.y * 0.08);
+  const yMax = referenceFrame ? referenceFrame.ceilingY + roomHeight * 0.08 : cameraPoses.bounds.max.y + Math.max(cameraSpan.y * 0.08, worldSpan.y * 0.08);
+
+  const interiorBounds = {
+    min: {
+      x: cameraPoses.bounds.min.x - padX,
+      y: yMin,
+      z: cameraPoses.bounds.min.z - padZ
+    },
+    max: {
+      x: cameraPoses.bounds.max.x + padX,
+      y: yMax,
+      z: cameraPoses.bounds.max.z + padZ
+    }
+  };
+
+  return {
+    source: "meshroom-cameras",
+    cameraCount: cameraPoses.cameras.length,
+    cameraCenters: cameraPoses.cameras.map((camera) => camera.center),
+    cameraViews: cameraPoses.cameras.map((camera) => ({
+      center: camera.center,
+      forward: cameraForwardFromRotation(camera.rotation)
+    })),
+    interiorBounds,
+    roomDiagonal: worldDiagonal,
+    closeSupportDistance: Math.max(worldDiagonal * 0.16, 0.16),
+    shellDistance: Math.max(worldDiagonal * 0.09, 0.12),
+    floorY: referenceFrame?.floorY ?? interiorBounds.min.y,
+    ceilingY: referenceFrame?.ceilingY ?? interiorBounds.max.y,
+    verticalShellMargin: Math.max(roomHeight * 0.08, worldSpan.y * 0.035, 0.04)
+  };
+}
+
+function countCameraSupport(geometry: FaceGeometry, classifier: InteriorVolumeClassifier): number {
+  if (classifier.source === "fallback" || geometry.normalLength <= Number.EPSILON) {
+    return 0;
+  }
+
+  const normalUnit = {
+    x: geometry.normal.x / geometry.normalLength,
+    y: geometry.normal.y / geometry.normalLength,
+    z: geometry.normal.z / geometry.normalLength
+  };
+  let support = 0;
+  const maxDistance = classifier.roomDiagonal * 1.35;
+
+  for (const cameraView of classifier.cameraViews) {
+    const cameraCenter = cameraView.center;
+    const vectorFromCamera = {
+      x: geometry.center.x - cameraCenter.x,
+      y: geometry.center.y - cameraCenter.y,
+      z: geometry.center.z - cameraCenter.z
+    };
+    const vectorToCamera = {
+      x: cameraCenter.x - geometry.center.x,
+      y: cameraCenter.y - geometry.center.y,
+      z: cameraCenter.z - geometry.center.z
+    };
+    const cameraDistance = Math.hypot(vectorToCamera.x, vectorToCamera.y, vectorToCamera.z);
+    if (cameraDistance <= Number.EPSILON || cameraDistance > maxDistance) {
+      continue;
+    }
+
+    if (cameraView.forward) {
+      const viewDot =
+        (cameraView.forward.x * vectorFromCamera.x +
+          cameraView.forward.y * vectorFromCamera.y +
+          cameraView.forward.z * vectorFromCamera.z) /
+        cameraDistance;
+      if (viewDot < 0.12) {
+        continue;
+      }
+    }
+
+    const frontDot =
+      (normalUnit.x * vectorToCamera.x + normalUnit.y * vectorToCamera.y + normalUnit.z * vectorToCamera.z) /
+      cameraDistance;
+    if (frontDot > 0.08 || cameraDistance <= classifier.closeSupportDistance) {
+      support += 1;
+      if (support >= 3) {
+        return support;
+      }
+    }
+  }
+
+  return support;
+}
+
+function nearestCameraCenter(point: Vertex3, classifier: InteriorVolumeClassifier): Vertex3 | null {
+  if (classifier.source === "fallback" || !classifier.cameraCenters.length) {
+    return null;
+  }
+
+  let nearest: Vertex3 | null = null;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  for (const cameraCenter of classifier.cameraCenters) {
+    const cameraDistance = distance(point, cameraCenter);
+    if (cameraDistance < nearestDistance) {
+      nearest = cameraCenter;
+      nearestDistance = cameraDistance;
+    }
+  }
+  return nearest;
+}
+
+function shouldReverseFaceTowardInteriorCamera(face: FaceRecord, vertices: Vertex3[], classifier: InteriorVolumeClassifier): boolean {
+  const geometry = computeFaceGeometry(face, vertices);
+  if (!geometry || geometry.normalLength <= Number.EPSILON) {
+    return false;
+  }
+
+  const cameraCenter = nearestCameraCenter(geometry.center, classifier);
+  if (!cameraCenter) {
+    return false;
+  }
+
+  const vectorToCamera = {
+    x: cameraCenter.x - geometry.center.x,
+    y: cameraCenter.y - geometry.center.y,
+    z: cameraCenter.z - geometry.center.z
+  };
+  const dot = geometry.normal.x * vectorToCamera.x + geometry.normal.y * vectorToCamera.y + geometry.normal.z * vectorToCamera.z;
+  return dot < 0;
+}
+
+function classifyInteriorFace(
+  face: FaceRecord,
+  vertices: Vertex3[],
+  classifier: InteriorVolumeClassifier,
+  worldMin: Vertex3,
+  worldMax: Vertex3
+): InteriorFaceClassification {
+  const geometry = computeFaceGeometry(face, vertices);
+  if (!geometry) {
+    return { kind: "ambiguous-interior", cameraSupport: 0 };
+  }
+
+  if (classifier.source === "fallback") {
+    return { kind: "ambiguous-interior", cameraSupport: 0 };
+  }
+
+  const outsideDistance = distanceOutsideBounds(geometry.center, classifier.interiorBounds);
+  const nearBoundary = isNearWorldBoundary(geometry.center, worldMin, worldMax);
+  const nearestCameraDistance = classifier.cameraCenters.reduce(
+    (nearest, cameraCenter) => Math.min(nearest, distance(geometry.center, cameraCenter)),
+    Number.POSITIVE_INFINITY
+  );
+  const cameraSupport = countCameraSupport(geometry, classifier);
+  const belowInterior = geometry.center.y < classifier.floorY - classifier.verticalShellMargin;
+  const aboveInterior = geometry.center.y > classifier.ceilingY + classifier.verticalShellMargin;
+  if ((belowInterior || aboveInterior) && cameraSupport < 2 && nearestCameraDistance > classifier.closeSupportDistance * 0.9) {
+    return { kind: "exterior-shell", cameraSupport: 0 };
+  }
+
+  if (cameraSupport >= 2) {
+    return { kind: "camera-visible-interior", cameraSupport };
+  }
+
+  const farOutsideWalkVolume = outsideDistance >= classifier.shellDistance && nearestCameraDistance > classifier.roomDiagonal * 0.42;
+  if (farOutsideWalkVolume) {
+    return { kind: "exterior-shell", cameraSupport };
+  }
+
+  const insideInteriorVolume = isInsideBounds(geometry.center, classifier.interiorBounds);
+  if (insideInteriorVolume && !nearBoundary) {
+    return { kind: "volume-interior", cameraSupport };
+  }
+
+  if (insideInteriorVolume && nearestCameraDistance <= classifier.roomDiagonal * 0.32) {
+    return { kind: "ambiguous-interior", cameraSupport };
+  }
+
+  if (
+    outsideDistance >= classifier.shellDistance &&
+    nearBoundary &&
+    nearestCameraDistance > classifier.closeSupportDistance * 1.35
+  ) {
+    return { kind: "exterior-shell", cameraSupport };
+  }
+
+  if (outsideDistance >= classifier.roomDiagonal * 0.24 && nearestCameraDistance > classifier.roomDiagonal * 0.42) {
+    return { kind: "exterior-shell", cameraSupport };
+  }
+
+  return { kind: "ambiguous-interior", cameraSupport };
+}
+
+function buildInteriorVolumeStats(
+  classifier: InteriorVolumeClassifier,
+  classifications: Iterable<InteriorFaceClassification>,
+  keptFaces: FaceRecord[]
+): InteriorVolumeStats {
+  let volumeInteriorFaces = 0;
+  let cameraVisibleInteriorFaces = 0;
+  let ambiguousInteriorFaces = 0;
+  let exteriorShellFaces = 0;
+  let interiorTexturedFaces = 0;
+
+  const classificationList = [...classifications];
+  for (const [index, classification] of classificationList.entries()) {
+    const face = keptFaces[index];
+    if (classification.kind === "exterior-shell") {
+      exteriorShellFaces += 1;
+      continue;
+    }
+
+    if (classification.kind === "volume-interior") {
+      volumeInteriorFaces += 1;
+    } else if (classification.kind === "camera-visible-interior") {
+      cameraVisibleInteriorFaces += 1;
+    } else {
+      ambiguousInteriorFaces += 1;
+    }
+
+    if (face?.material) {
+      interiorTexturedFaces += 1;
+    }
+  }
+
+  const interiorFaces = volumeInteriorFaces + cameraVisibleInteriorFaces + ambiguousInteriorFaces;
+  return {
+    source: classifier.source,
+    cameraCount: classifier.cameraCount,
+    totalFaces: keptFaces.length,
+    volumeInteriorFaces,
+    cameraVisibleInteriorFaces,
+    ambiguousInteriorFaces,
+    exteriorShellFaces,
+    interiorTextureCoverage: Math.round((interiorFaces > 0 ? interiorTexturedFaces / interiorFaces : 0) * 1000) / 1000,
+    exteriorTextureLeakRatio: 0
+  };
 }
 
 async function readSourceMaterialBlocks(sourceObjPath: string, mtllibs: string[]): Promise<Map<string, string[]>> {
@@ -481,6 +867,173 @@ function componentFromFaceIndexes(faceIndexes: number[], faces: FaceRecord[], ve
   };
 }
 
+function buildSubsetComponents(
+  faceIndexes: number[],
+  faces: FaceRecord[],
+  vertices: Vertex3[],
+  worldSpanX: number,
+  worldSpanZ: number,
+  classifications: InteriorFaceClassification[] | null = null
+): InteriorComponentStats[] {
+  if (!faceIndexes.length) {
+    return [];
+  }
+
+  const allowedFaceIndexes = new Set(faceIndexes);
+  const faceAdjacency = new Map<number, number[]>();
+  const vertexToFaces = new Map<number, number[]>();
+
+  for (const faceIndex of faceIndexes) {
+    const face = faces[faceIndex];
+    if (!face) {
+      continue;
+    }
+
+    for (const ref of face.vertices) {
+      const connectedFaces = vertexToFaces.get(ref.v) ?? [];
+      connectedFaces.push(faceIndex);
+      vertexToFaces.set(ref.v, connectedFaces);
+    }
+  }
+
+  for (const faceIndex of faceIndexes) {
+    const neighbors = new Set<number>();
+    const face = faces[faceIndex];
+    if (!face) {
+      continue;
+    }
+
+    for (const ref of face.vertices) {
+      const connectedFaces = vertexToFaces.get(ref.v) ?? [];
+      for (const candidate of connectedFaces) {
+        if (candidate !== faceIndex && allowedFaceIndexes.has(candidate)) {
+          neighbors.add(candidate);
+        }
+      }
+    }
+
+    faceAdjacency.set(faceIndex, [...neighbors]);
+  }
+
+  const visited = new Set<number>();
+  const components: InteriorComponentStats[] = [];
+  for (const faceIndex of faceIndexes) {
+    if (visited.has(faceIndex)) {
+      continue;
+    }
+
+    const queue = [faceIndex];
+    const componentFaceIndexes: number[] = [];
+    visited.add(faceIndex);
+
+    while (queue.length) {
+      const currentFaceIndex = queue.pop()!;
+      componentFaceIndexes.push(currentFaceIndex);
+      for (const neighbor of faceAdjacency.get(currentFaceIndex) ?? []) {
+        if (!visited.has(neighbor)) {
+          visited.add(neighbor);
+          queue.push(neighbor);
+        }
+      }
+    }
+
+    const baseComponent = componentFromFaceIndexes(componentFaceIndexes, faces, vertices, worldSpanX, worldSpanZ);
+    let cameraSupportTotal = 0;
+    let cameraVisibleFaces = 0;
+    let volumeFaces = 0;
+    let ambiguousFaces = 0;
+
+    if (classifications) {
+      for (const currentFaceIndex of componentFaceIndexes) {
+        const classification = classifications[currentFaceIndex];
+        if (!classification) {
+          ambiguousFaces += 1;
+          continue;
+        }
+        cameraSupportTotal += classification.cameraSupport;
+        if (classification.kind === "camera-visible-interior") {
+          cameraVisibleFaces += 1;
+        } else if (classification.kind === "volume-interior") {
+          volumeFaces += 1;
+        } else if (classification.kind === "ambiguous-interior") {
+          ambiguousFaces += 1;
+        }
+      }
+    }
+
+    components.push({
+      ...baseComponent,
+      cameraSupportTotal,
+      cameraVisibleFaces,
+      volumeFaces,
+      ambiguousFaces
+    });
+  }
+
+  return components;
+}
+
+function selectFocusedInteriorFaceIndexes(
+  faceIndexes: number[],
+  faces: FaceRecord[],
+  vertices: Vertex3[],
+  worldSpanX: number,
+  worldSpanZ: number,
+  classifications: InteriorFaceClassification[]
+): Set<number> {
+  if (!faceIndexes.length) {
+    return new Set<number>();
+  }
+
+  const components = buildSubsetComponents(faceIndexes, faces, vertices, worldSpanX, worldSpanZ, classifications);
+  if (components.length <= 1 || components.length > 256) {
+    return new Set(faceIndexes);
+  }
+
+  const totalInteriorFaces = faceIndexes.length;
+  const sorted = [...components].sort((left, right) => {
+    const leftSupport = left.cameraSupportTotal / Math.max(left.faceCount, 1);
+    const rightSupport = right.cameraSupportTotal / Math.max(right.faceCount, 1);
+    const leftScore =
+      left.faceCount * 1.2 +
+      left.cameraVisibleFaces * 1.5 +
+      left.volumeFaces * 1.15 +
+      left.coverage * totalInteriorFaces * 0.08 +
+      leftSupport * 120;
+    const rightScore =
+      right.faceCount * 1.2 +
+      right.cameraVisibleFaces * 1.5 +
+      right.volumeFaces * 1.15 +
+      right.coverage * totalInteriorFaces * 0.08 +
+      rightSupport * 120;
+    return rightScore - leftScore;
+  });
+
+  const largestFaceCount = sorted[0]?.faceCount ?? totalInteriorFaces;
+  const kept = new Set<number>();
+  let keptFaces = 0;
+  for (const [index, component] of sorted.entries()) {
+    const faceShare = component.faceCount / Math.max(totalInteriorFaces, 1);
+    const supportAverage = component.cameraSupportTotal / Math.max(component.faceCount, 1);
+    const keep =
+      index === 0 ||
+      keptFaces / Math.max(totalInteriorFaces, 1) < 0.96 ||
+      component.faceCount >= Math.max(600, Math.round(totalInteriorFaces * 0.025)) ||
+      component.faceCount >= largestFaceCount * 0.08 ||
+      (component.cameraVisibleFaces >= Math.max(120, Math.round(largestFaceCount * 0.02)) && supportAverage >= 0.75) ||
+      (component.coverage >= 0.02 && faceShare >= 0.006);
+
+    if (!keep) {
+      continue;
+    }
+
+    component.faceIndexes.forEach((currentFaceIndex) => kept.add(currentFaceIndex));
+    keptFaces += component.faceCount;
+  }
+
+  return kept.size ? kept : new Set(faceIndexes);
+}
+
 function keepComponent(component: ComponentStats, sceneType: SceneType, worldMin: Vertex3, worldMax: Vertex3, totalFaces: number, trimY: number): boolean {
   const sizeX = component.max.x - component.min.x;
   const sizeY = component.max.y - component.min.y;
@@ -540,7 +1093,8 @@ function shouldPreserveTexturedInteriorComponents(sceneType: SceneType, componen
 export async function prepareFaithfulMeshArtifact(
   sourceObjPath: string,
   destinationDir: string,
-  sceneType: SceneType
+  sceneType: SceneType,
+  options: PrepareFaithfulMeshOptions = {}
 ): Promise<FaithfulMeshArtifact> {
   const raw = await readFile(sourceObjPath, "utf8");
   const parsed = parseObj(raw);
@@ -552,7 +1106,8 @@ export async function prepareFaithfulMeshArtifact(
       removedComponents: 0,
       removedFaces: 0,
       keptFaces: parsed.faces.length,
-      referenceFrame: computeReferenceFrame(parsed.vertices)
+      referenceFrame: computeReferenceFrame(parsed.vertices),
+      interiorVolumeStats: null
     };
   }
 
@@ -652,37 +1207,19 @@ export async function prepareFaithfulMeshArtifact(
       removedComponents: 0,
       removedFaces: 0,
       keptFaces: parsed.faces.length,
-      referenceFrame: computeReferenceFrame(parsed.vertices)
+      referenceFrame: computeReferenceFrame(parsed.vertices),
+      interiorVolumeStats: null
     };
   }
 
-  const usedVertices = new Set<number>();
-  const usedTexCoords = new Set<number>();
-  const usedNormals = new Set<number>();
-  for (const face of keptFaces) {
-    for (const ref of face.vertices) {
-      usedVertices.add(ref.v);
-      if (ref.vt) {
-        usedTexCoords.add(ref.vt);
-      }
-      if (ref.vn) {
-        usedNormals.add(ref.vn);
-      }
-    }
-  }
-
-  const sortedVertices = [...usedVertices].sort((left, right) => left - right);
-  const sortedTexCoords = [...usedTexCoords].sort((left, right) => left - right);
-  const sortedNormals = [...usedNormals].sort((left, right) => left - right);
-  const vertexMap = new Map(sortedVertices.map((index, mapped) => [index, mapped + 1]));
-  const texCoordMap = new Map(sortedTexCoords.map((index, mapped) => [index, mapped + 1]));
-  const normalMap = new Map(sortedNormals.map((index, mapped) => [index, mapped + 1]));
-  const lines: string[] = [];
   const faithfulFileName = `${basename(sourceObjPath, extname(sourceObjPath))}-faithful.obj`;
   const faithfulObjPath = join(destinationDir, faithfulFileName);
   const faithfulMtlName = `${basename(faithfulFileName, extname(faithfulFileName))}.mtl`;
-  const faithfulVertices = sortedVertices.map((index) => parsed.vertices[index - 1]!);
-  const referenceFrame = computeReferenceFrame(faithfulVertices);
+  const lines: string[] = [];
+  const faithfulVertices = [...new Set(keptFaces.flatMap((face) => face.vertices.map((ref) => ref.v)))]
+    .sort((left, right) => left - right)
+    .map((index) => parsed.vertices[index - 1]!);
+  const classificationReferenceFrame = computeReferenceFrame(faithfulVertices);
   const faithfulWorldMin = faithfulVertices.reduce(
     (accumulator, point) => ({
       x: Math.min(accumulator.x, point.x),
@@ -700,25 +1237,83 @@ export async function prepareFaithfulMeshArtifact(
     { x: Number.NEGATIVE_INFINITY, y: Number.NEGATIVE_INFINITY, z: Number.NEGATIVE_INFINITY }
   );
   const exteriorFaces = new Set<FaceRecord>();
+  let interiorVolumeStats: InteriorVolumeStats | null = null;
   let interiorMaterialMap: Map<string | null, string> | null = null;
+  let interiorClassifier: InteriorVolumeClassifier | null = null;
+  let focusedInteriorFaceIndexes: Set<number> | null = null;
 
   if (sceneType === "interior") {
     const interiorMaterials = new Set<string | null>();
+    const classifier = buildInteriorVolumeClassifier(
+      options.cameraPoses,
+      faithfulWorldMin,
+      faithfulWorldMax,
+      classificationReferenceFrame
+    );
+    interiorClassifier = classifier;
+    const classifications: InteriorFaceClassification[] = [];
 
     for (const face of keptFaces) {
-      if (isExteriorInteriorSurface(face, parsed.vertices, faithfulWorldMin, faithfulWorldMax, referenceFrame)) {
+      const classification = classifyInteriorFace(face, parsed.vertices, classifier, faithfulWorldMin, faithfulWorldMax);
+      classifications.push(classification);
+      if (classification.kind === "exterior-shell") {
         exteriorFaces.add(face);
       } else {
         interiorMaterials.add(face.material);
       }
     }
 
+    interiorVolumeStats = buildInteriorVolumeStats(classifier, classifications, keptFaces);
+    const interiorFaceIndexes = classifications.flatMap((classification, index) =>
+      classification.kind === "exterior-shell" ? [] : [index]
+    );
+    focusedInteriorFaceIndexes = selectFocusedInteriorFaceIndexes(
+      interiorFaceIndexes,
+      keptFaces,
+      parsed.vertices,
+      faithfulWorldMax.x - faithfulWorldMin.x,
+      faithfulWorldMax.z - faithfulWorldMin.z,
+      classifications
+    );
+    if (focusedInteriorFaceIndexes.size) {
+      for (const [index, face] of keptFaces.entries()) {
+        if (!focusedInteriorFaceIndexes.has(index) && !exteriorFaces.has(face)) {
+          exteriorFaces.add(face);
+        }
+      }
+    }
     interiorMaterialMap = buildPrefixedMaterialMap(interiorMaterials, "interior", "interior_default");
     await writeFaithfulInteriorMtl(sourceObjPath, destinationDir, faithfulMtlName, parsed.mtllibs, interiorMaterialMap);
     lines.push(`mtllib ${faithfulMtlName}`);
   } else {
     parsed.mtllibs.forEach((mtllib) => lines.push(`mtllib ${mtllib}`));
   }
+
+  const facesToWrite = sceneType === "interior" ? keptFaces.filter((face) => !exteriorFaces.has(face)) : keptFaces;
+  const outputFaces = facesToWrite.length ? facesToWrite : keptFaces;
+  const usedVertices = new Set<number>();
+  const usedTexCoords = new Set<number>();
+  const usedNormals = new Set<number>();
+  for (const face of outputFaces) {
+    for (const ref of face.vertices) {
+      usedVertices.add(ref.v);
+      if (ref.vt) {
+        usedTexCoords.add(ref.vt);
+      }
+      if (ref.vn) {
+        usedNormals.add(ref.vn);
+      }
+    }
+  }
+
+  const sortedVertices = [...usedVertices].sort((left, right) => left - right);
+  const sortedTexCoords = [...usedTexCoords].sort((left, right) => left - right);
+  const sortedNormals = [...usedNormals].sort((left, right) => left - right);
+  const vertexMap = new Map(sortedVertices.map((index, mapped) => [index, mapped + 1]));
+  const texCoordMap = new Map(sortedTexCoords.map((index, mapped) => [index, mapped + 1]));
+  const normalMap = new Map(sortedNormals.map((index, mapped) => [index, mapped + 1]));
+  const publishedVertices = sortedVertices.map((index) => parsed.vertices[index - 1]!);
+  const referenceFrame = computeReferenceFrame(publishedVertices);
 
   sortedVertices.forEach((index) => {
     const vertex = parsed.vertices[index - 1]!;
@@ -738,12 +1333,18 @@ export async function prepareFaithfulMeshArtifact(
     lines.push(`f ${faceLine}`);
   };
 
-  for (const face of keptFaces) {
+  for (const face of outputFaces) {
     if (sceneType === "interior" && interiorMaterialMap) {
-      const material = exteriorFaces.has(face)
-        ? "exterior_shell"
-        : interiorMaterialMap.get(face.material) ?? "interior_default";
-      writeFace(material, formatFaceReferences(face, vertexMap, texCoordMap, normalMap));
+      if (exteriorFaces.has(face)) {
+        continue;
+      }
+
+      const material = interiorMaterialMap.get(face.material) ?? "interior_default";
+      const reverseTowardCamera =
+        interiorClassifier
+          ? shouldReverseFaceTowardInteriorCamera(face, parsed.vertices, interiorClassifier)
+          : false;
+      writeFace(material, formatFaceReferences(face, vertexMap, texCoordMap, normalMap, reverseTowardCamera, false));
       continue;
     }
 
@@ -757,7 +1358,8 @@ export async function prepareFaithfulMeshArtifact(
     fileName: faithfulFileName,
     removedComponents,
     removedFaces: parsed.faces.length - keptFaces.length,
-    keptFaces: keptFaces.length,
-    referenceFrame
+    keptFaces: outputFaces.length,
+    referenceFrame,
+    interiorVolumeStats
   };
 }

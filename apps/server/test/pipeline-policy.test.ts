@@ -55,6 +55,10 @@ function diagnosticsWithColmap(patch: Partial<JobDiagnostics["colmap"]>, chunkVa
       invalidChunks: 5 - Math.round(5 * chunkValidRatio),
       validRatio: chunkValidRatio,
       mergedFrames: 90,
+      coveredImageRatio: Math.max(chunkValidRatio, 0.9),
+      salvageableChunks: Math.round(5 * chunkValidRatio),
+      salvageableFrames: 90,
+      salvageableImageRatio: Math.max(chunkValidRatio, 0.9),
       chunks: []
     },
     mergeConfidence: 0,
@@ -114,20 +118,52 @@ test("decideInteriorColmapPublishMode publishes best-effort for useful partial g
 });
 
 test("decideInteriorColmapPublishMode allows best-effort when global map is strong but chunks are weak", () => {
-  const result = decideInteriorColmapPublishMode(
-    diagnosticsWithColmap(
-      {
-        inputImages: 108,
-        registeredImages: 103,
-        registeredRatio: 0.9537,
-        pointCount: 21522,
-        meanReprojectionError: 1.1836,
-        meanTrackLength: 3.1976,
-        meanObservationsPerRegImage: 668.16
-      },
-      0.1428
-    )
+  const diagnostics = diagnosticsWithColmap(
+    {
+      inputImages: 108,
+      registeredImages: 103,
+      registeredRatio: 0.9537,
+      pointCount: 21522,
+      meanReprojectionError: 1.1836,
+      meanTrackLength: 3.1976,
+      meanObservationsPerRegImage: 668.16
+    },
+    0.1428
   );
+  diagnostics.chunkStats = {
+    ...diagnostics.chunkStats!,
+    coveredImageRatio: 0.28,
+    salvageableChunks: 2,
+    salvageableFrames: 41,
+    salvageableImageRatio: 0.38
+  };
+
+  const result = decideInteriorColmapPublishMode(diagnostics);
+  assert.equal(result.accepted, true);
+  assert.equal(result.publishMode, "best-effort");
+});
+
+test("decideInteriorColmapPublishMode accepts best-effort when chunk coverage is useful despite low valid chunk count", () => {
+  const diagnostics = diagnosticsWithColmap(
+    {
+      registeredImages: 79,
+      registeredRatio: 0.79,
+      pointCount: 14800,
+      meanReprojectionError: 1.31,
+      meanTrackLength: 2.7,
+      meanObservationsPerRegImage: 465
+    },
+    0.2
+  );
+  diagnostics.chunkStats = {
+    ...diagnostics.chunkStats!,
+    coveredImageRatio: 0.48,
+    salvageableChunks: 4,
+    salvageableFrames: 64,
+    salvageableImageRatio: 0.64
+  };
+
+  const result = decideInteriorColmapPublishMode(diagnostics);
   assert.equal(result.accepted, true);
   assert.equal(result.publishMode, "best-effort");
 });

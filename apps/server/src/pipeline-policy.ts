@@ -66,7 +66,12 @@ export function labelForPublishMode(mode: PublishMode, confidence: number): Conf
 
 export function computeMergeConfidence(diagnostics: JobDiagnostics): number {
   const metrics = diagnostics.colmap;
-  const chunkScore = diagnostics.chunkStats?.validRatio ?? metrics.registeredRatio;
+  const chunkCoverage =
+    diagnostics.chunkStats?.coveredImageRatio ??
+    diagnostics.chunkStats?.salvageableImageRatio ??
+    diagnostics.chunkStats?.validRatio ??
+    metrics.registeredRatio;
+  const chunkScore = Math.max(diagnostics.chunkStats?.validRatio ?? 0, chunkCoverage);
   const registeredScore = metrics.registeredRatio;
   const pointScore = Math.min(1, metrics.pointCount / interiorPolicyThresholds.colmapFinal.minPointCount);
   const observationScore = Math.min(
@@ -95,6 +100,11 @@ export function decideInteriorColmapPublishMode(diagnostics: JobDiagnostics): {
   const thresholds = interiorPolicyThresholds;
   const mergeConfidence = computeMergeConfidence(diagnostics);
   const chunkRatio = diagnostics.chunkStats?.validRatio ?? 1;
+  const chunkCoverage =
+    diagnostics.chunkStats?.coveredImageRatio ??
+    diagnostics.chunkStats?.salvageableImageRatio ??
+    chunkRatio;
+  const salvageableCoverage = diagnostics.chunkStats?.salvageableImageRatio ?? chunkCoverage;
 
   const strongGlobalPass =
     metrics.registeredRatio >= thresholds.colmapFinal.minRegisteredRatio &&
@@ -105,7 +115,7 @@ export function decideInteriorColmapPublishMode(diagnostics: JobDiagnostics): {
 
   const finalPass =
     strongGlobalPass &&
-    (chunkRatio >= thresholds.chunk.minValidChunkRatio || mergeConfidence >= 0.82);
+    (chunkCoverage >= thresholds.chunk.minValidChunkRatio || chunkRatio >= thresholds.chunk.minValidChunkRatio || mergeConfidence >= 0.82);
 
   if (finalPass) {
     return {
@@ -122,7 +132,7 @@ export function decideInteriorColmapPublishMode(diagnostics: JobDiagnostics): {
     (metrics.meanReprojectionError ?? Number.POSITIVE_INFINITY) <= thresholds.bestEffort.maxReprojectionError &&
     metrics.pointCount >= thresholds.bestEffort.minPointCount &&
     (metrics.meanObservationsPerRegImage ?? 0) >= thresholds.bestEffort.minMeanObservations &&
-    (chunkRatio >= 0.5 || mergeConfidence >= 0.72 || strongGlobalPass);
+    (chunkCoverage >= 0.45 || salvageableCoverage >= 0.55 || chunkRatio >= 0.5 || mergeConfidence >= 0.72 || strongGlobalPass);
 
   if (bestEffortPass) {
     return {
@@ -140,7 +150,8 @@ export function decideInteriorColmapPublishMode(diagnostics: JobDiagnostics): {
     `registro ${Math.round(metrics.registeredRatio * 100)}%`,
     `pontos ${metrics.pointCount}`,
     `obs/imagem ${Math.round(metrics.meanObservationsPerRegImage ?? 0)}`,
-    `chunks validos ${Math.round(chunkRatio * 100)}%`
+    `chunks validos ${Math.round(chunkRatio * 100)}%`,
+    `cobertura chunk ${Math.round(chunkCoverage * 100)}%`
   ];
 
   return {

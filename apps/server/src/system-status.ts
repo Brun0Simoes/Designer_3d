@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import os from "node:os";
 import { promisify } from "node:util";
-import { appPort, localUrl, workspaceRoot } from "./config.js";
+import { appPort, localUrl, scratchRoot, workspaceRoot } from "./config.js";
+import { getGaussianSplatReadiness } from "./gaussian-splat.js";
 import { resolveMeshroomExecutable } from "./meshroom.js";
 import { getRouteInfo, getTailscaleInfo } from "./tailscale.js";
 import type { AppSettings, SystemStatus } from "./types.js";
@@ -36,7 +37,8 @@ async function getGpuInfo(): Promise<SystemStatus["gpu"]> {
 
 async function getFreeDiskGb(): Promise<number | null> {
   try {
-    const drive = workspaceRoot.slice(0, 1);
+    const target = scratchRoot !== workspaceRoot ? scratchRoot : workspaceRoot;
+    const drive = target.slice(0, 1);
     const result = await execFileAsync(
       "powershell",
       ["-NoProfile", "-Command", `Get-PSDrive -Name ${drive} | Select-Object -ExpandProperty Free`],
@@ -53,12 +55,13 @@ async function getFreeDiskGb(): Promise<number | null> {
 }
 
 export async function getSystemStatus(settings: AppSettings): Promise<SystemStatus> {
-  const [gpu, freeDiskGb, tailscale, routes, resolvedExecutable] = await Promise.all([
+  const [gpu, freeDiskGb, tailscale, routes, resolvedExecutable, faithfulReadiness] = await Promise.all([
     getGpuInfo(),
     getFreeDiskGb(),
     getTailscaleInfo(),
     getRouteInfo(),
-    resolveMeshroomExecutable(settings.meshroomExecutable)
+    resolveMeshroomExecutable(settings.meshroomExecutable),
+    getGaussianSplatReadiness()
   ]);
 
   return {
@@ -85,6 +88,13 @@ export async function getSystemStatus(settings: AppSettings): Promise<SystemStat
       detail: resolvedExecutable
         ? `Meshroom pronto em ${resolvedExecutable}.`
         : "Meshroom nao encontrado automaticamente na raiz do projeto ou nos caminhos padrao."
+    },
+    faithfulBackend: {
+      python: faithfulReadiness.python,
+      trainScript: faithfulReadiness.trainScript,
+      viewerBinary: faithfulReadiness.viewerBinary,
+      available: faithfulReadiness.ready,
+      detail: faithfulReadiness.detail
     },
     tailscale,
     routes

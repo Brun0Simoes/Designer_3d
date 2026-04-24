@@ -10,7 +10,9 @@ import type {
   AtlasStats,
   BaselineComparison,
   HoleStats,
+  InteriorVolumeStats,
   RenderabilityReport,
+  SceneType,
   TextureStats,
   ViewerCompatibility
 } from "./types.js";
@@ -33,6 +35,7 @@ export interface ArtifactCandidateEvaluation {
   candidates: ArtifactCandidate[];
   selectedCandidate: ArtifactCandidateId;
   selectedMesh: MeshCandidateInput;
+  selectedSplat: SplatCandidateInput | null;
   textureStats: TextureStats;
   holeStats: HoleStats;
   renderability: RenderabilityReport;
@@ -184,7 +187,8 @@ function computeCandidateScore(metrics: ArtifactCandidateMetrics): number {
   const textureScore = Math.min(1, Math.max(coverage, interiorCoverage));
   const webScore = metrics.webSafe ? 1 : 0.55;
   const atlasScore = metrics.textureCount > 0 ? Math.min(1, metrics.textureCount / 2) : 0;
-  return Math.round((geometryScore * 22 + textureScore * 42 + webScore * 24 + atlasScore * 12) * 100) / 100;
+  const shellPenalty = metrics.exteriorFaces > metrics.faces * 0.35 ? 0.92 : 1;
+  return Math.round((geometryScore * 22 + textureScore * 42 + webScore * 24 + atlasScore * 12) * shellPenalty * 100) / 100;
 }
 
 function candidateRequiresPhotographicTexture(id: ArtifactCandidateId): boolean {
@@ -258,7 +262,7 @@ function chooseMeshCandidate(
   inputs: MeshCandidateInput[],
   candidates: ArtifactCandidate[]
 ): MeshCandidateInput {
-  const preferred = ["splat", "faithful-web", "faithful-clean", "meshroom-baseline"] as ArtifactCandidateId[];
+  const preferred = ["faithful-web", "faithful-clean", "meshroom-baseline"] as ArtifactCandidateId[];
   for (const id of preferred) {
     const candidate = candidates.find((item) => item.id === id && item.publishable && item.metrics.renderable);
     if (!candidate || candidate.type !== "mesh") {
@@ -273,9 +277,45 @@ function chooseMeshCandidate(
   return inputs[0]!;
 }
 
-function buildTextureStats(selected: ArtifactCandidate, atlasStats: AtlasStats): TextureStats {
+function chooseSelectedCandidate(input: {
+  sceneType: SceneType;
+  meshInputs: MeshCandidateInput[];
+  splatInput: SplatCandidateInput | null;
+  candidates: ArtifactCandidate[];
+}): {
+  selectedCandidateId: ArtifactCandidateId;
+  selectedMesh: MeshCandidateInput;
+  selectedSplat: SplatCandidateInput | null;
+} {
+  const selectedMesh = chooseMeshCandidate(input.meshInputs, input.candidates);
+  const splatCandidate = input.candidates.find(
+    (candidate) => candidate.id === "splat" && candidate.type === "splat" && candidate.publishable && candidate.metrics.renderable
+  );
+
+  if (input.sceneType === "interior" && input.splatInput && splatCandidate) {
+    return {
+      selectedCandidateId: "splat",
+      selectedMesh,
+      selectedSplat: input.splatInput
+    };
+  }
+
+  return {
+    selectedCandidateId: selectedMesh.id,
+    selectedMesh,
+    selectedSplat: null
+  };
+}
+
+function buildTextureStats(
+  selected: ArtifactCandidate,
+  atlasStats: AtlasStats,
+  interiorVolumeStats: InteriorVolumeStats | null | undefined
+): TextureStats {
   const interiorFaceCoverage =
-    selected.metrics.interiorFaces > 0
+    interiorVolumeStats
+      ? interiorVolumeStats.interiorTextureCoverage
+      : selected.metrics.interiorFaces > 0
       ? selected.metrics.texturedFaces / selected.metrics.interiorFaces
       : selected.metrics.faces > 0
         ? selected.metrics.texturedFaces / selected.metrics.faces
@@ -288,7 +328,8 @@ function buildTextureStats(selected: ArtifactCandidate, atlasStats: AtlasStats):
     webAtlasCount: atlasStats.generatedAtlases,
     webMaxTextureSide: atlasStats.maxAtlasSide,
     interiorFaceCoverage: Math.round(Math.min(1, interiorFaceCoverage) * 1000) / 1000,
-    exteriorNeutralizedFaces: selected.metrics.exteriorFaces,
+    exteriorNeutralizedFaces: interiorVolumeStats?.exteriorShellFaces ?? selected.metrics.exteriorFaces,
+    exteriorTextureLeakRatio: interiorVolumeStats?.exteriorTextureLeakRatio ?? 0,
     seamScore: Math.round((selected.metrics.textureCount >= 2 ? 0.74 : 0.62) * 100) / 100
   };
 }
@@ -320,12 +361,14 @@ function buildBaselineComparison(selected: ArtifactCandidate): BaselineCompariso
 }
 
 export async function evaluateArtifactCandidates(input: {
+  sceneType: SceneType;
   modelDir: string;
   meshCandidates: MeshCandidateInput[];
   splatCandidate: SplatCandidateInput | null;
   atlasStats: AtlasStats;
   removedComponents: number;
   removedFaces: number;
+  interiorVolumeStats?: InteriorVolumeStats | null;
 }): Promise<ArtifactCandidateEvaluation> {
   const meshCandidates = await Promise.all(
     input.meshCandidates.map((candidate) => evaluateMeshCandidate(input.modelDir, candidate))
@@ -334,24 +377,29 @@ export async function evaluateArtifactCandidates(input: {
     ? [await evaluateSplatCandidate(input.splatCandidate), ...meshCandidates]
     : meshCandidates;
 
-  const selectedMesh = chooseMeshCandidate(input.meshCandidates, candidates);
-  const selectedCandidateId = selectedMesh.id;
+  const { selectedCandidateId, selectedMesh, selectedSplat } = chooseSelectedCandidate({
+    sceneType: input.sceneType,
+    meshInputs: input.meshCandidates,
+    splatInput: input.splatCandidate,
+    candidates
+  });
   const selected = candidates.find((candidate) => candidate.id === selectedCandidateId)!;
+  const selectedMeshCandidate = candidates.find((candidate) => candidate.id === selectedMesh.id) ?? selected;
   const markedCandidates = candidates.map((candidate) => ({
     ...candidate,
     selected: candidate.id === selectedCandidateId
   }));
 
-  const textureStats = buildTextureStats(selected, input.atlasStats);
+  const textureStats = buildTextureStats(selectedMeshCandidate, input.atlasStats, input.interiorVolumeStats);
   const holeStats: HoleStats = {
-    estimatedHoleRatio: Math.round((input.removedFaces / Math.max(selected.metrics.faces + input.removedFaces, 1)) * 1000) / 1000,
+    estimatedHoleRatio: Math.round((input.removedFaces / Math.max(selectedMeshCandidate.metrics.faces + input.removedFaces, 1)) * 1000) / 1000,
     removedComponents: input.removedComponents,
     removedFaces: input.removedFaces,
-    largeHoleRisk: input.removedFaces > selected.metrics.faces * 1.4
+    largeHoleRisk: input.removedFaces > selectedMeshCandidate.metrics.faces * 1.4
   };
   const renderability: RenderabilityReport = {
     faithfulNonEmpty: selected.metrics.renderable,
-    selectedNonEmpty: selected.metrics.faces > 0,
+    selectedNonEmpty: selected.type === "splat" ? selected.metrics.renderable : selected.metrics.faces > 0,
     checkedAt: new Date().toISOString(),
     reason: selected.metrics.renderable ? null : selected.reason
   };
@@ -364,7 +412,9 @@ export async function evaluateArtifactCandidates(input: {
     fallbackReason: baselineComparison.baselineCompatible ? null : baselineComparison.reasons.join(" ")
   };
 
-  const decisionReason = selected.id === "faithful-web"
+  const decisionReason = selected.id === "splat"
+    ? "Selecionado Gaussian Splatting como reconstrucao fiel final: viewer local renderizavel disponivel."
+    : selected.id === "faithful-web"
     ? "Selecionado faithful-web: textura capada para WebGL sem alterar os originais do ZIP."
     : selected.reason ?? `Selecionado ${selected.label} por ser o candidato seguro mais forte.`;
 
@@ -377,6 +427,7 @@ export async function evaluateArtifactCandidates(input: {
         generatedAt: new Date().toISOString(),
         selectedCandidate: selectedCandidateId,
         textureStats,
+        interiorVolumeStats: input.interiorVolumeStats ?? null,
         atlasStats: input.atlasStats,
         candidates: markedCandidates
       },
@@ -405,6 +456,7 @@ export async function evaluateArtifactCandidates(input: {
     candidates: markedCandidates,
     selectedCandidate: selectedCandidateId,
     selectedMesh,
+    selectedSplat,
     textureStats,
     holeStats,
     renderability,

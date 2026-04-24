@@ -793,7 +793,8 @@ function createDefaultDiagnostics(sceneType: SceneType, imageCount: number): Job
     geometry: {
       referenceFrameConfidence: 0,
       removedComponents: 0,
-      removedFaces: 0
+      removedFaces: 0,
+      interiorVolumeStats: null
     },
     fallbacks: {
       pipeline: null,
@@ -1195,7 +1196,8 @@ export async function analyzeInputPhotos(
     geometry: {
       referenceFrameConfidence: 0,
       removedComponents: 0,
-      removedFaces: 0
+      removedFaces: 0,
+      interiorVolumeStats: null
     },
     fallbacks: {
       pipeline: null,

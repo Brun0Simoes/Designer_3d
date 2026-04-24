@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  selectColmapPayload,
   isRetryableColmapFailure,
   summarizeColmapFailureOutput,
   tryParseJsonObject
@@ -35,4 +36,29 @@ test("isRetryableColmapFailure retries native COLMAP crashes without a JSON payl
   assert.equal(isRetryableColmapFailure("O processo do COLMAP encerrou sem retornar metricas validas", false), true);
   assert.equal(isRetryableColmapFailure("No images with matches found", false), false);
   assert.equal(isRetryableColmapFailure("A validacao geometrica excedeu a memory", true), true);
+});
+
+test("selectColmapPayload prefers complete metrics over partial fallback", () => {
+  const payload = selectColmapPayload([
+    { status: "partial", registeredImages: 23 },
+    { status: "ok", registeredImages: 91 }
+  ]);
+
+  assert.deepEqual(payload, {
+    status: "ok",
+    registeredImages: 91
+  });
+});
+
+test("selectColmapPayload falls back to partial metrics when global output is missing", () => {
+  const payload = selectColmapPayload([
+    null,
+    { status: "partial", registeredImages: 23, chunkStats: { validChunks: 1 } }
+  ]);
+
+  assert.deepEqual(payload, {
+    status: "partial",
+    registeredImages: 23,
+    chunkStats: { validChunks: 1 }
+  });
 });
